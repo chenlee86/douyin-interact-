@@ -17,3 +17,7 @@ __pycache__/
 # IDE
 .vscode/
 .idea/
+
+.venv/
+style.local.txt
+*.local.json

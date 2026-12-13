@@ -1,3 +1,9 @@
+# DA 点名助手开发分支
+
+**[打开 Windows / Linux 使用说明](QUICKSTART.md)**。双击 Windows 的 start.bat，先选 1 仅监控。新入口为 monitor.py，以下是上游原项目说明。
+
+---
+
 # 抖音直播间实时互动系统
 
 **火山 ASR（语音识别）+ DeepSeek LLM（智能决策）+ 6 种消费者角色轮换 + 自动弹幕**

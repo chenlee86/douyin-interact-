@@ -2,6 +2,8 @@
 import argparse
 import asyncio
 import logging
+import json
+from pathlib import Path
 import re
 from dataclasses import dataclass
 
@@ -20,6 +22,7 @@ log = logging.getLogger("monitor")
 class Room:
     rid: str
     name: str
+    handle: str = ""
 
     @property
     def url(self):
@@ -41,7 +44,7 @@ def parse_feed(payload):
         rid = str(item.get("web_rid", ""))
         name = (detail.get("owner") or {}).get("nickname")
         if str(detail.get("status")) == "0" and re.fullmatch("[0-9]+", rid) and name:
-            result[rid] = Room(rid, name)
+            result[rid] = Room(rid, name, str(detail["owner"].get("display_id") or detail["owner"].get("unique_id") or ""))
     return list(result.values())
 
 
@@ -51,7 +54,10 @@ def choose(rooms, target):
         target = link[1]
     if target.startswith("https://") or target.startswith("http://"):
         raise ValueError("请用 https://live.douyin.com/数字 或完整昵称")
-    matches = [r for r in rooms if (r.rid if target.isdigit() else r.name) == target]
+    if target.startswith("@"):
+        matches = [r for r in rooms if r.handle and r.handle == target[1:]]
+    else:
+        matches = [r for r in rooms if (r.rid if target.isdigit() else r.name) == target]
     if len(matches) > 1:
         raise ValueError("发现重名，请改用房间号")
     return matches[0] if matches else None
@@ -101,6 +107,8 @@ async def watch(chat, target, interval, make_listener=None):
                 if not await chat.ensure_login(force=True):
                     raise ValueError("需要重新扫码登录")
             rooms = await followed(page)
+            if rooms and target.startswith("@") and not any(r.handle for r in rooms):
+                raise ValueError("关注列表未提供抖音号，请改用数字直播间号")
             room = choose(rooms, target)
             if room:
                 await visit(page, room, make_listener() if make_listener else None)
@@ -117,22 +125,37 @@ async def watch(chat, target, interval, make_listener=None):
 
 
 async def run(args):
+    make_listener = None
+    if args.mode != "monitor":
+        from voice import prepare
+        make_listener = prepare(args.mode, args.model, args.device)
     chat = DouyinChat()
     try:
         await chat.start()
         if not await chat.ensure_login():
             return
+        config = Path(__file__).with_name("monitor.local.json")
         target = args.target
+        if not target and config.exists():
+            handle = json.loads(config.read_text(encoding="utf-8-sig")).get("douyin_id", "").strip()
+            if handle:
+                target = "@" + handle.lstrip("@")
         if not target:
-            rooms = await followed(chat.page)
+            try:
+                rooms = await followed(chat.page)
+            except (ValueError, BrowserError):
+                log.warning("暂时无法读取关注列表，可输入目标后等待重试")
+                rooms = []
             print("关注列表里正在直播的主播：")
             for room in rooms:
                 print(room.rid, room.name)
-            target = (await asyncio.to_thread(input, "请输入要等待的主播完整昵称或房间号：")).strip()
+            target = (await asyncio.to_thread(input, "请输入 @抖音号、主播完整昵称或数字房间号：")).strip()
         if not target:
             raise SystemExit("未指定主播，已退出")
         choose([], target)
-        await watch(chat, target, max(30, args.interval))
+        if args.mode == "send" and not (target.isdigit() or LINK.fullmatch(target) or target.startswith("@")):
+            raise SystemExit("自动发送请指定 @抖音号、数字房间号或直播链接，避免重名误发")
+        await watch(chat, target, max(30, args.interval), make_listener)
     finally:
         await chat.close()
 
@@ -141,6 +164,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", nargs="?", help="已关注主播的完整昵称、数字房间号或直播间链接")
     parser.add_argument("--interval", type=int, default=60, help="开播检查间隔，至少 30 秒")
+    parser.add_argument("--mode", choices=("monitor", "listen", "preview", "send"), default="monitor")
+    parser.add_argument("--model", default="small", help="faster-whisper 本地目录或模型名")
+    parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     try:
         asyncio.run(run(parser.parse_args()))
