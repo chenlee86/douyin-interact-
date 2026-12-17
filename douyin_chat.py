@@ -18,6 +18,7 @@
 """
 
 import asyncio
+import os
 import logging
 import re
 import sys
@@ -100,6 +101,7 @@ class DouyinChat:
     """
 
     def __init__(self, headless: bool = False):
+        Path("screenshots").mkdir(exist_ok=True)
         self.user_data_dir = str(Path(__file__).parent / "browser_data")
         self.headless = headless
         self._playwright = None
@@ -129,6 +131,20 @@ class DouyinChat:
 
         # persistent context 自带初始页面
         self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
+        self.bind_page(self._page)
+        return self
+
+    def bind_page(self, page):
+        self._page = page
+        self.audio_url = None
+        def observe(response):
+            from urllib.parse import urlsplit
+            u = urlsplit(response.url)
+            if (response.ok and u.scheme in ("https","http") and
+                    (u.hostname or "").endswith(".douyincdn.com") and u.path.endswith(".flv")
+                    and getattr(self,"room_path",None) == urlsplit(self._page.url).path):
+                self.audio_url = response.url
+        self._page.on("response", observe)
         self._page.on("console", lambda msg: logger.debug(f"[浏览器] {msg.text}"))
 
         logger.info(f"✅ 浏览器已启动 (user_data: {self.user_data_dir})")
@@ -214,6 +230,9 @@ class DouyinChat:
         if not self._page:
             raise RuntimeError("请先调用 start()")
 
+        from urllib.parse import urlsplit
+        self.room_path = urlsplit(room_url).path
+        self.audio_url = None
         logger.info(f"打开直播间: {room_url}")
         await self._page.goto(room_url, wait_until="domcontentloaded",
                                timeout=timeout * 1000)
@@ -221,25 +240,32 @@ class DouyinChat:
         await asyncio.sleep(5)
 
         # 尝试多种选择器定位输入框
-        for sel in _INPUT_SELECTORS:
-            try:
-                await self._page.wait_for_selector(sel, timeout=3000)
-                logger.info(f"✅ 直播间已加载，输入框: {sel}")
-                self._ready = True
-                return True
-            except Exception:
-                continue
+        for _ in range(5):
+            for sel in _INPUT_SELECTORS:
+                if await self._page.locator(sel).first.is_visible():
+                    logger.info("输入框已确认")
+                    self._ready = True
+                    return True
+            await asyncio.sleep(1)
+        body = await self._page.locator("body").inner_text(timeout=3000)
+        for note in ("直播已结束","暂未开播","未开播","验证后继续","已下播"):
+            if note in body:
+                print("页面提示",note)
+                break
 
         # 截图留档（加超时，防页面未加载完卡死）
         try:
-            await self._page.screenshot(path="debug_room_load.png", timeout=5000)
+            await self._page.screenshot(path="screenshots/debug_room_load.png", timeout=5000)
         except Exception:
             pass
         logger.warning("⚠️ 未找到输入框，后续发送会重试查找")
-        self._ready = True  # 仍标记就绪，send_message 会再试
+        self._ready = False
         return False
 
     async def send_message(self, text: str) -> bool:
+        if os.getenv("DRY_RUN","true").lower() != "false" or not getattr(self,"send_confirmed",False):
+            print("仅预览",text)
+            return False
         """发送弹幕消息
 
         自动重试查找输入框，支持 input/textarea 和 contenteditable div。
@@ -248,13 +274,19 @@ class DouyinChat:
             logger.error("❌ 浏览器未启动")
             return False
 
+        from urllib.parse import urlsplit
+        def in_room():
+            url = urlsplit(self._page.url)
+            return url.hostname == "live.douyin.com" and url.path.rstrip("/") == self.room_path.rstrip("/")
+        if not in_room():
+            return False
         # 查找输入框
         input_elem = None
         for sel in _INPUT_SELECTORS:
             try:
                 elem = await self._page.wait_for_selector(sel, state="attached",
                                                            timeout=2000)
-                if elem and await elem.is_visible():
+                if elem and await elem.is_visible() and await elem.evaluate("el => el.isContentEditable || el.matches('textarea,input')"):
                     input_elem = elem
                     logger.info(f"找到输入框: {sel}")
                     break
@@ -262,11 +294,13 @@ class DouyinChat:
                 continue
 
         if not input_elem:
-            await self._page.screenshot(path="debug_no_input.png")
-            logger.error("❌ 找不到输入框，截图已保存: debug_no_input.png")
+            await self._page.screenshot(path="screenshots/debug_no_input.png")
+            logger.error("❌ 找不到输入框，截图已保存: screenshots/debug_no_input.png")
             return False
 
         try:
+            if not in_room() or await input_elem.evaluate("el => (el.value || el.innerText || '').trim().length > 0"):
+                return False
             # 聚焦并清空
             await input_elem.click()
             await asyncio.sleep(0.3)
@@ -285,7 +319,9 @@ class DouyinChat:
             await asyncio.sleep(0.5)
 
             # Enter 发送
-            await self._page.keyboard.press("Enter")
+            if not in_room() or not await input_elem.evaluate("el => el === document.activeElement"):
+                return False
+            await input_elem.press("Enter")
             logger.info(f"✅ 已发送: {text}")
             await asyncio.sleep(0.5)
 

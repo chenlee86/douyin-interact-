@@ -17,3 +17,14 @@ __pycache__/
 # IDE
 .vscode/
 .idea/
+
+.venv/
+logs/
+models/
+debug_*.png
+pip.tmp
+watch-state.*
+
+.venv-qwen/
+
+/DEPLOYMENT_LOG.md

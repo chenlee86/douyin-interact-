@@ -237,11 +237,51 @@ def ffmpeg_audio(url: str) -> subprocess.Popen:
 
 # ── 主逻辑 ────────────────────────────────────────
 
+LOCAL = os.getenv("ASR_BACKEND","cuda") == "cuda"
+AUTO_REPLY_ROOMS = frozenset()
+SEND_COOLDOWN = 30.0
+
+def normalize_call(text):
+    import unicodedata
+    return unicodedata.normalize("NFKC", text).lower().translate(str.maketrans("嗎還歡來","吗还欢来"))
+
+WAKE_NAME = r"(?:斯派克|(?<![a-z0-9_])" + r"[\s.·,，]*".join("spica") + r"(?![a-z0-9_]))"
+
+def wake_candidate(text):
+    text = normalize_call(text)
+    if re.search(WAKE_NAME,text):
+        return "exact"
+    if re.search(r"斯皮卡|斯派卡|史派克|思派克|斯比卡|(?<![a-z])spike(?![a-z])",text):
+        return "possible"
+    return None
+
+def wake_prompt(text):
+    import unicodedata
+    return re.sub(WAKE_NAME, "SPICA", unicodedata.normalize("NFKC",text), flags=re.I)
+
+def mentions_wake_word(text):
+    text = normalize_call(text)
+    if not re.search(WAKE_NAME, text):
+        return False
+    return len(re.findall(r"[一-鿿]", re.sub(WAKE_NAME, "", text))) >= 2
+
+def wake_reply(text):
+    text = normalize_call(text)
+    name = WAKE_NAME
+    gap = r"[\s,，。！!、]*"
+    if re.search(r"欢迎(?:来到直播间|回来|一下)?"+gap+name, text):
+        return "来啦，谢谢欢迎～"
+    if re.search(name+gap+r"(?:你)?(?:还)?(?:在不在|在吗)", text):
+        return "在呢～"
+    if re.search(name+gap+r"你好|你好"+gap+name, text):
+        return "你好呀～"
+    return ""
+
 MAX_RETRIES = 11  # 首次尝试 + 最多 10 次重连后退出
 
 async def run(room_id: str):
     print("=" * 50)
-    print("  抖音互动 PoC — 火山(豆包) ASR  (自动重连版)")
+    print("直播语音识别" if LOCAL else "火山 ASR")
     print("=" * 50)
 
     # 0. 初始化弹幕模块（只做一次，跨重连复用）
@@ -252,7 +292,13 @@ async def run(room_id: str):
             await chat.start()
 
             # 自动处理登录：先尝试已有 cookies，失效则打开页面让用户扫码
-            await chat.ensure_login()
+            if os.getenv("DRY_RUN","true").lower() == "false":
+                if await chat.ensure_login():
+                    chat.send_confirmed = room_id in AUTO_REPLY_ROOMS or input("输入 确认发送 才会公开发送弹幕：") == "确认发送"
+                else:
+                    print("登录未确认，降级为预览")
+            else:
+                print("仅预览，跳过强制登录")
 
             room_url = f"https://live.douyin.com/{room_id}"
             await chat.open_room(room_url)
@@ -263,6 +309,8 @@ async def run(room_id: str):
         except Exception as e:
             print(f"  ⚠️ 弹幕模块初始化失败: {e}")
             print("     ASR 仍会运行，但不会自动发送弹幕")
+            if chat:
+                await chat.close()
             chat = None
     else:
         print("  ⚠️ 弹幕模块未安装 (需 pip install playwright)")
@@ -283,49 +331,207 @@ async def run(room_id: str):
     else:
         print("  ⚠️ LLM 引擎模块未找到，使用传统关键词匹配")
 
-    retry = 0
-    while retry < MAX_RETRIES:
-        retry += 1
-        if retry > 1:
-            print(f"\n🔁 第 {retry} 次重连 ({time.strftime('%H:%M:%S')})...")
-            await asyncio.sleep(3)
+    try:
+        retry = 0
+        while retry < MAX_RETRIES:
+            retry += 1
+            if retry > 1:
+                print(f"\n🔁 第 {retry} 次重连 ({time.strftime('%H:%M:%S')})...")
+                await asyncio.sleep(3)
 
-        try:
-            await _run_once(room_id, chat, llm_engine)
-        except websockets.ConnectionClosed as e:
-            print(f"\n  ⚠️ WebSocket 断开: {e}")
-            print(f"  等待 5 秒后重连...")
-            await asyncio.sleep(5)
-            continue
-        except (OSError, ConnectionError, asyncio.TimeoutError) as e:
-            print(f"\n  ⚠️ 网络异常: {e}")
-            print(f"  等待 8 秒后重连...")
-            await asyncio.sleep(8)
-            continue
-        except Exception as e:
-            # 非预期异常：打印堆栈然后重试
-            import traceback
-            traceback.print_exc()
-            print(f"\n  ⚠️ 未知错误: {e}")
-            print(f"  等待 10 秒后重连...")
-            await asyncio.sleep(10)
-            continue
+            try:
+                await _run_once(room_id, chat, llm_engine)
+            except websockets.ConnectionClosed as e:
+                print(f"\n  ⚠️ WebSocket 断开: {e}")
+                print(f"  等待 5 秒后重连...")
+                await asyncio.sleep(5)
+                continue
+            except (OSError, ConnectionError, asyncio.TimeoutError) as e:
+                print(f"\n  ⚠️ 网络异常: {e}")
+                print(f"  等待 8 秒后重连...")
+                await asyncio.sleep(8)
+                continue
+            except Exception as e:
+                # 非预期异常：打印堆栈然后重试
+                import traceback
+                traceback.print_exc()
+                print(f"\n  ⚠️ 未知错误: {e}")
+                print(f"  等待 10 秒后重连...")
+                await asyncio.sleep(10)
+                continue
 
-    print(f"\n  ⛔ 已达最大重连次数 ({MAX_RETRIES - 1} 次)，程序退出")
-    if chat:
+        print(f"\n  ⛔ 已达最大重连次数 ({MAX_RETRIES - 1} 次)，程序退出")
+    finally:
+        if chat:
+            await chat.close()
+
+
+ROOMS = ("41936537131", "68518845364")
+
+
+async def run_both():
+    """一次只打开一个房间，音频中断后恢复检查。"""
+    chat = DouyinChat(headless=False)
+    engines = {}
+    try:
+        await chat.start()
+        while not chat.page.is_closed():
+            for room_id in reversed(ROOMS):
+                chat.send_confirmed = False
+                chat.audio_url = None
+                chat._ready = False
+                chat.room_path = "/" + room_id
+                url = "https://live.douyin.com/" + room_id
+                try:
+                    print(f"[{room_id}] 检查开播状态")
+                    await chat.page.goto(url, wait_until="domcontentloaded", timeout=20000)
+                    status = None
+                    for delay in (3, 5):
+                        await asyncio.sleep(delay)
+                        if chat.page.url.split("?")[0].rstrip("/") != url:
+                            break
+                        body = await chat.page.locator("body").inner_text(timeout=4000)
+                        if any(word in body for word in ("安全验证", "验证后继续", "请完成验证")):
+                            break
+                        if any(word in body for word in ("直播已结束", "暂未开播", "已下播")):
+                            status = "4"
+                            break
+                        html = (await chat.page.content()).replace(chr(92), "")
+                        match = re.search(r'"roomStore":\{"roomInfo":\{"room":\{[^{}]{0,512}?"status":([24]),', html)
+                        if match:
+                            status = match[1]
+                            break
+                        if chat.audio_url and await chat.page.evaluate("Array.from(document.querySelectorAll('video')).some(v=>!v.paused && v.readyState>=2)"):
+                            status = "2"
+                            break
+                    if status != "2":
+                        print(f"[{room_id}] 暂未开播" if status=="4" else f"[{room_id}] 未确认开播")
+                        continue
+                    chat.send_confirmed = (room_id in AUTO_REPLY_ROOMS and any(
+                        c["name"]=="sessionid" for c in await chat._context.cookies(url)))
+                    print(f"[{room_id}] 正在直播", "SPICA 点名自动回复" if chat.send_confirmed else "仅预览")
+                    if room_id not in engines and LLM_AVAILABLE:
+                        engines[room_id] = create_engine_from_env()
+                    if not chat.audio_url:
+                        await asyncio.sleep(3)
+                    task = asyncio.create_task(_run_once(room_id,chat,engines.get(room_id)))
+                    try:
+                        while not task.done():
+                            done,_ = await asyncio.wait({task},timeout=10)
+                            if done:
+                                break
+                            body = await chat.page.locator("body").inner_text(timeout=4000)
+                            if chat.page.url.split("?")[0].rstrip("/") != url or "直播已结束" in body or "已下播" in body:
+                                break
+                        if task.done():
+                            await task
+                    finally:
+                        task.cancel()
+                        await asyncio.gather(task,return_exceptions=True)
+                except Exception as error:
+                    if chat.page.is_closed():
+                        return
+                    print(f"[{room_id}] {type(error).__name__}，继续检查另一房间")
+                finally:
+                    chat.send_confirmed = False
+            print("本轮结束，15 秒后重新检查")
+            await asyncio.sleep(15)
+    finally:
         await chat.close()
 
 
 async def _run_once(room_id: str, chat, llm_engine=None):
     """单次运行会话（含一次完整的 WebSocket 连接）"""
     # 1. 获取流
-    info = get_stream(room_id)
+    info = {}
+    if chat and chat.audio_url:
+        info = {"url":chat.audio_url,"live":True,"anchor":await chat.page.title()}
+        chat.audio_url = None
+    if not info:
+        info = await asyncio.to_thread(get_stream, room_id)
+    if not info and chat and not chat.page.is_closed():
+        await chat.page.reload(wait_until="domcontentloaded")
+        await asyncio.sleep(5)
+        if chat.audio_url:
+            info = {"url":chat.audio_url,"live":True,"anchor":await chat.page.title()}
+            chat.audio_url = None
     if not info or not info.get("live"):
-        print("  ❌ 未开播，30 秒后重试...")
+        print(f"[{room_id}] 未获取到流，30 秒后重试...")
         await asyncio.sleep(30)
         raise ConnectionError("未开播")
-    print(f"\n  主播: {info['anchor']}  |  流: {info['url'][:50]}...")
+    print(f"\n[{room_id}] 已获取流，主播 {info['anchor']}")
 
+    async def handle(txt):
+        nonlocal last_send_time
+        # ── LLM 决策 / 关键词兜底 ──
+        reply = None
+        source = ""
+
+        reply = wake_reply(txt)
+        if reply:
+            source = "SPICA 点名"
+        elif not mentions_wake_word(txt):
+            return
+        elif llm_engine and llm_engine.is_available:
+            now = time.monotonic()
+            if now < getattr(llm_engine, "_next_wake_request", 0):
+                print("SPICA 点名请求冷却中，已跳过")
+                return
+            llm_engine._next_wake_request = now + 30
+            print(f"[{room_id}][LLM 请求] 识别到 SPICA 点名")
+            reply = await llm_engine.generate(wake_prompt(txt), allow_fallback=False)
+            if reply and (time.monotonic() - now >= SEND_COOLDOWN or
+                          re.search(r"跳过|https?://|www\.|[\r\n]|[0-9]{7,}|无法回答这个问题",reply,re.I)):
+                print("跳过过期或不合适的候选")
+                return
+            if reply:
+                source = "LLM"
+
+        # LLM 未生成 → 关键词兜底
+        if not reply:
+            matched_keywords = []
+            matched_reply = None
+            for keywords, rule_reply in REPLY_RULES:
+                found = [kw for kw in keywords if kw in txt]
+                if found:
+                    matched_keywords = found
+                    matched_reply = rule_reply
+                    break
+            if matched_keywords:
+                reply = matched_reply
+                source = f"关键词: {', '.join(matched_keywords)}"
+
+        # ── 发送弹幕 ──
+        if reply:
+            now = time.time()
+            if not chat or not getattr(chat,"send_confirmed",False) or room_id not in AUTO_REPLY_ROOMS or source not in {"SPICA 点名", "LLM"} or os.getenv("DRY_RUN","true").lower() != "false":
+                print(f"[{room_id}][仅预览] {reply}")
+            elif now - getattr(chat, "last_sent", 0) >= SEND_COOLDOWN:
+                chat.last_sent = now
+                print(f"\n  🎯 [{source}] → {reply}")
+                try:
+                    if not await chat.send_message(reply):
+                        print("未发送，检查登录或弹幕输入框")
+                    else:
+                        print(f"[已按回车提交] {source}，平台是否展示以直播间为准")
+                except Exception as e:
+                    print(f"  ⚠️ 弹幕发送异常: {e}")
+            else:
+                print(f"\n  🎯 [{source}] → {reply} (冷却中)")
+
+    last_send_time = 0
+    if LOCAL:
+        import local_asr
+        from gift_alert import notify
+
+        async def on_gift(key, mode):
+            if room_id in ROOMS:
+                await notify(room_id, key, mode, live=(
+                    room_id in AUTO_REPLY_ROOMS and getattr(chat, "send_confirmed", False)
+                ))
+
+        return await local_asr.stream(ffmpeg_audio(info["url"]), handle, wake_candidate,
+                                      label=f"[{room_id}]", on_gift=on_gift)
     # 2. 启动 ffmpeg
     ff = ffmpeg_audio(info["url"])
     await asyncio.sleep(1.5)
@@ -369,7 +575,6 @@ async def _run_once(room_id: str, chat, llm_engine=None):
     # 6. 后台读取器 + LLM 决策 + 弹幕发送
     last_text = ""
     last_send_time = 0.0
-    SEND_COOLDOWN = 6.0
 
     async def reader():
         nonlocal last_text, last_send_time
@@ -389,43 +594,7 @@ async def _run_once(room_id: str, chat, llm_engine=None):
                     last_text = txt
                     print(f"\r  🎤 {txt}", end="", flush=True)
 
-                    # ── LLM 决策 / 关键词兜底 ──
-                    reply = None
-                    source = ""
-
-                    # 优先 LLM 引擎
-                    if llm_engine and llm_engine.is_available:
-                        reply = await llm_engine.generate(txt)
-                        if reply:
-                            source = "LLM"
-                            print(f"\n  🧠 [LLM] → {reply}")
-
-                    # LLM 未生成 → 关键词兜底
-                    if not reply:
-                        matched_keywords = []
-                        matched_reply = None
-                        for keywords, rule_reply in REPLY_RULES:
-                            found = [kw for kw in keywords if kw in txt]
-                            if found:
-                                matched_keywords = found
-                                matched_reply = rule_reply
-                                break
-                        if matched_keywords:
-                            reply = matched_reply
-                            source = f"关键词: {', '.join(matched_keywords)}"
-
-                    # ── 发送弹幕 ──
-                    if reply:
-                        now = time.time()
-                        if chat and now - last_send_time >= SEND_COOLDOWN:
-                            last_send_time = now
-                            print(f"\n  🎯 [{source}] → {reply}")
-                            try:
-                                await chat.send_message(reply)
-                            except Exception as e:
-                                print(f"  ⚠️ 弹幕发送异常: {e}")
-                        else:
-                            print(f"\n  🎯 [{source}] → {reply} (冷却中)")
+                    await handle(txt)
         except websockets.ConnectionClosed:
             pass
 
@@ -472,7 +641,7 @@ async def _run_once(room_id: str, chat, llm_engine=None):
 
 
 def main():
-    if not VOLC_APP_ID or not VOLC_ACCESS_TOKEN:
+    if not LOCAL and (not VOLC_APP_ID or not VOLC_ACCESS_TOKEN):
         print("❌ 请在 .env 中设置 VOLC_APP_ID 和 VOLC_ACCESS_TOKEN")
         sys.exit(1)
 
@@ -487,7 +656,11 @@ def main():
         print("用法: python douyin_interact.py <直播间URL>")
         sys.exit(1)
 
-    asyncio.run(run(extract_room_id(room)))
+    room_id = None if room == "--both" else extract_room_id(room)
+    if LOCAL:
+        import local_asr
+        local_asr.prepare()
+    asyncio.run(run_both() if room_id is None else run(room_id))
 
 
 if __name__ == "__main__":

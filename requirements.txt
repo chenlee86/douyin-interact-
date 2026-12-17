@@ -1,5 +1,11 @@
-# 抖音互动软件依赖
-httpx>=0.28.0
-websockets>=12.0
-python-dotenv>=1.0.0
-playwright>=1.40.0
+# Windows 安装脚本先从 PyTorch 官方 CUDA 12.8 索引安装 torch。
+torch==2.9.1
+transformers==5.27.1
+accelerate==1.16.0
+numpy==2.3.5
+soundfile==0.14.0
+webrtcvad-wheels==2.0.14.post1
+httpx==0.29.0
+websockets==15.0.1
+python-dotenv==1.2.4
+playwright==1.66.0

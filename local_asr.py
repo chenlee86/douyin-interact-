@@ -1,0 +1,188 @@
+"""Speech recognition with local, online and dual modes."""
+import asyncio
+import os
+from functools import cache
+from pathlib import Path
+
+MODEL = Path(__file__).resolve().parent / "models" / "qwen3-asr-1.7b"
+REPO = "Qwen/Qwen3-ASR-1.7B-hf"
+
+
+class QwenRecognizer:
+    def __init__(self):
+        if not (MODEL / "model.safetensors").is_file():
+            raise RuntimeError("缺少 Qwen3-ASR-1.7B 权重，请运行安装依赖.bat")
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+        import torch
+        if not torch.cuda.is_available():
+            raise RuntimeError("未检测到 CUDA，请检查显卡驱动和 PyTorch GPU 版本")
+        from transformers import AutoModelForMultimodalLM, AutoProcessor
+        print("正在加载 Qwen3-ASR-1.7B", torch.cuda.get_device_name(), flush=True)
+        self.processor = AutoProcessor.from_pretrained(MODEL, local_files_only=True)
+        self.model = AutoModelForMultimodalLM.from_pretrained(
+            MODEL, device_map="cuda:0", dtype=torch.bfloat16,
+            local_files_only=True, use_kernels=False, attn_implementation="sdpa"
+        ).eval()
+        print("Qwen3-ASR-1.7B 已就绪", self.model.device, self.model.dtype, flush=True)
+
+    def transcribe(self, raw):
+        import numpy as np
+        import torch
+        audio = np.frombuffer(raw, dtype="<i2").astype("float32") / 32768
+        if len(audio) < 6400 or np.max(np.abs(audio)) < .002:
+            return ""
+        with torch.inference_mode():
+            data = self.processor.apply_transcription_request(
+                audio=audio, language="Chinese", return_tensors="pt"
+            ).to(self.model.device, self.model.dtype)
+            output = self.model.generate(**data, do_sample=False, max_new_tokens=96)
+            tokens = output[:, data["input_ids"].shape[1]:]
+            text = self.processor.decode(tokens, return_format="transcription_only")
+            return (text if isinstance(text,str) else text[0]).strip()
+
+
+@cache
+def gpu():
+    return QwenRecognizer()
+
+
+def recognize(raw):
+    return gpu().transcribe(raw)
+
+
+def phrases(pipe):
+    """16 kHz mono s16le. Split on pauses, with a hard cap for continuous speech."""
+    import webrtcvad
+    vad = webrtcvad.Vad(2)
+    data = bytearray()
+    speech = quiet = 0
+    while True:
+        block = pipe.read(16000)
+        if not block:
+            if speech >= 8:
+                yield bytes(data)
+            return
+        data.extend(block)
+        for i in range(0, len(block)-639, 640):
+            if vad.is_speech(block[i:i+640],16000):
+                speech += 1
+                quiet = 0
+            else:
+                quiet += 1
+        if len(data) >= 224000 or (len(data) >= 80000 and quiet >= 14):
+            if speech >= 8:
+                yield bytes(data)
+            data.clear()
+            speech = quiet = 0
+
+import threading
+_inference_lock = threading.Lock()
+
+
+def serial_recognize(raw):
+    with _inference_lock:
+        return recognize(raw)
+
+
+def mode():
+    default = "dual" if os.getenv("WORKERS_AI_ENABLED","true").lower()=="true" else "local"
+    choice = os.getenv("ZHIBO_ASR", default).strip().lower()
+    if choice not in ("online", "local", "dual"):
+        raise RuntimeError("ZHIBO_ASR 仅支持 online、local、dual")
+    return choice
+
+
+def prepare():
+    choice = mode()
+    if choice == "online":
+        print("Workers AI 在线转写，所有检测到的语音片段将发送到 Cloudflare")
+        from workers_ai_check import connect
+        try:
+            connect()
+        except Exception as exc:
+            raise RuntimeError("Workers AI 连接失败，请检查 Wrangler 登录和网络，或使用 zhibo-local") from exc
+    else:
+        print("Qwen 本地识别 + Workers AI 点名复核" if choice == "dual" else "Qwen 仅本地识别")
+        gpu()
+
+
+async def stream(ff, handle, candidate, label="", *, on_gift=None):
+    from gift_alert import match
+    choice = mode()
+    if choice != "local":
+        from workers_ai_check import review_pcm
+    queue = asyncio.Queue(2)
+    loop = asyncio.get_running_loop()
+    async def consume():
+        next_request = 0
+        while True:
+            started, raw, text, kind = await queue.get()
+            if loop.time()-started > 12:
+                continue
+            first_gift = match(text)
+            cloud = ""
+            if choice == "online":
+                if loop.time() < next_request:
+                    continue
+                try:
+                    text = await asyncio.to_thread(review_pcm, raw)
+                except Exception as exc:
+                    status = getattr(getattr(exc, "response", None), "status_code", None)
+                    delay = 60 if status in (401,403,429) else 5
+                    print(label, "在线转写失败", status or type(exc).__name__, delay, "秒后重试")
+                    next_request = loop.time()+delay
+                    continue
+                if not text:
+                    continue
+                print(label, "[Workers AI]", text)
+            elif choice == "dual" and loop.time() >= next_request:
+                next_request = loop.time()+15
+                try:
+                    cloud = await asyncio.wait_for(asyncio.to_thread(review_pcm,raw),15)
+                    print(label, "[Workers AI]",cloud)
+                    if not cloud or candidate(cloud) != "exact":
+                        print(label,"云端未确认点名，跳过")
+                        continue
+                    if kind == "possible":
+                        text = cloud
+                except Exception as exc:
+                    print(label,"云端复核失败，仅使用明确的本地点名",type(exc).__name__)
+                    next_request = loop.time()+60
+            gift = first_gift or match(text) or match(cloud)
+            if gift:
+                if choice == "dual" and first_gift != match(cloud):
+                    print(label, "礼物口令未获双模型一致确认，跳过")
+                elif on_gift and loop.time()-started <= 20:
+                    await on_gift(gift, choice)
+                continue
+            if candidate(text)=="exact" and loop.time()-started <= 20:
+                await handle(text)
+    task = asyncio.create_task(consume())
+    chunks = phrases(ff.stdout)
+    try:
+        while True:
+            raw = await asyncio.to_thread(next, chunks, None)
+            if not raw:
+                raise ConnectionError("音频流中断")
+            if task.done():
+                await task
+            if choice == "online":
+                if queue.full():
+                    queue.get_nowait()
+                queue.put_nowait((loop.time(),raw,"",None))
+                continue
+            text = await asyncio.to_thread(serial_recognize,raw)
+            if text:
+                print(label, "识别", text)
+                kind = candidate(text)
+                if not kind:
+                    continue
+                if queue.full():
+                    queue.get_nowait()
+                queue.put_nowait((loop.time(),raw,text,kind))
+    finally:
+        ff.kill()
+        ff.wait()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

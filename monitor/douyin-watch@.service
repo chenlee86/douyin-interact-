@@ -1,0 +1,21 @@
+[Unit]
+Description=Douyin room %i monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Environment=WATCH_ROOM_ID=%i
+Environment=TG_PROXY=http://127.0.0.1:50002
+User=douyin-watch
+WorkingDirectory=/opt/douyin-watch
+Environment=CHROMIUM_PATH=/usr/bin/chromium
+StateDirectory=douyin-watch-%i
+ExecStart=/opt/douyin-watch/.venv/bin/python -u watch.py
+Restart=always
+RestartSec=30
+PrivateTmp=true
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
